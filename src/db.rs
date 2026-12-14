@@ -182,7 +182,7 @@ pub trait StorageBackend: 'static + Debug + Send + Sync {
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(crate) const FULL_RANGE: (Bound<u64>, Bound<u64>) = (Bound::Unbounded, Bound::Unbounded);
 
-// The most subtrees that a verification of the checksums remembers: about 1.5 MiB of them
+// The most subtrees that a verification of the checksums remembers: under 1 MiB of them
 const MAX_VERIFIED_SUBTREES: usize = 10_000;
 
 #[cfg_attr(not(any(windows, unix, target_os = "wasi")), allow(dead_code))]

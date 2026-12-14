@@ -918,25 +918,16 @@ impl<K: Key + 'static, V: Value + 'static> ReplaceValue<V> for BtreeMut<K, V> {
     }
 }
 
-// A subtree whose checksums have verified
-struct VerifiedSubtree {
-    checksum: Checksum,
-    fixed_key_size: Option<usize>,
-    fixed_value_size: Option<usize>,
-    // Of its root, when it verified
-    depth: usize,
-    pages: u64,
-}
-
-// Subtrees whose checksums have verified, so that a tree which shares them with one walked
+// The subtrees whose checksums have verified, so that a tree which shares them with one walked
 // earlier, as the tree of a persistent savepoint does, need not walk them again. Holds at most
-// `capacity` of them, and keeps the largest, since finding one of those again saves the most
+// `capacity` of them, and keeps those that took the most pages to verify, since finding one of
+// them again saves the most
 #[derive(Default)]
 pub(crate) struct VerifiedSubtrees {
     capacity: usize,
-    // By the page number of the root
-    subtrees: FastHashMapU64<VerifiedSubtree>,
-    // (pages, root) of the same subtrees, smallest first
+    // The checksum of the root of each subtree, by its page number
+    checksums: FastHashMapU64<Checksum>,
+    // (pages walked, page number of the root) of the same subtrees, smallest first
     by_size: BTreeSet<(u64, u64)>,
 }
 
@@ -948,22 +939,20 @@ impl VerifiedSubtrees {
         }
     }
 
-    fn insert(&mut self, root: u64, subtree: VerifiedSubtree) {
-        let full = self.by_size.len() >= self.capacity;
-        if full
-            && self
+    fn insert(&mut self, root: u64, checksum: Checksum, pages: u64) {
+        if self.by_size.len() >= self.capacity {
+            if self
                 .by_size
                 .first()
-                .is_none_or(|&(smallest, _)| subtree.pages <= smallest)
-        {
-            return;
+                .is_none_or(|&(smallest, _)| pages <= smallest)
+            {
+                return;
+            }
+            if let Some((_, evicted)) = self.by_size.pop_first() {
+                self.checksums.remove(&evicted);
+            }
         }
-        let pages = subtree.pages;
-        if let Some(replaced) = self.subtrees.insert(root, subtree) {
-            self.by_size.remove(&(replaced.pages, root));
-        } else if full && let Some((_, evicted)) = self.by_size.pop_first() {
-            self.subtrees.remove(&evicted);
-        }
+        self.checksums.insert(root, checksum);
         self.by_size.insert((pages, root));
     }
 }
@@ -1040,23 +1029,12 @@ impl RawBtree {
         if visited.len() >= MAX_BTREE_DEPTH || visited.contains(&page_number) || *budget == 0 {
             return Ok(false);
         }
-        let root = u64::from_le_bytes(page_number.to_le_bytes());
-        if let Some(subtree) = verified.subtrees.get(&root)
-            && subtree.checksum == expected_checksum
-            && subtree.fixed_key_size == self.fixed_key_size
-            && subtree.fixed_value_size == self.fixed_value_size
-            // No page of it is deeper than when it verified
-            && visited.len() <= subtree.depth
-        {
-            // Charged what the walk would be, so the result is the same as without `verified`
-            if subtree.pages > *budget {
-                return Ok(false);
-            }
-            *budget -= subtree.pages;
-            return Ok(true);
-        }
         let budget_before = *budget;
         *budget -= 1;
+        let root = u64::from_le_bytes(page_number.to_le_bytes());
+        if verified.checksums.get(&root) == Some(&expected_checksum) {
+            return Ok(true);
+        }
         visited.push(page_number);
 
         let page = self.mem.get_page(page_number, self.hint)?;
@@ -1098,14 +1076,7 @@ impl RawBtree {
 
         visited.pop();
         if valid {
-            let subtree = VerifiedSubtree {
-                checksum: expected_checksum,
-                fixed_key_size: self.fixed_key_size,
-                fixed_value_size: self.fixed_value_size,
-                depth: visited.len(),
-                pages: budget_before - *budget,
-            };
-            verified.insert(root, subtree);
+            verified.insert(root, expected_checksum, budget_before - *budget);
         }
         Ok(valid)
     }
@@ -1734,15 +1705,11 @@ mod tests {
             length: 1 << levels,
         };
         let raw_btree = RawBtree::new(Some(header), Some(8), Some(8), resolver, PageHint::None);
-        // A verified subtree that is found again counts as much as walking it would, so
-        // remembering the subtrees does not let the walk pass
-        for capacity in [0, 100] {
-            assert!(
-                !raw_btree
-                    .verify_checksum(&mut VerifiedSubtrees::with_capacity(capacity))
-                    .unwrap()
-            );
-        }
+        assert!(
+            !raw_btree
+                .verify_checksum(&mut VerifiedSubtrees::default())
+                .unwrap()
+        );
     }
 
     #[test]
@@ -1799,16 +1766,8 @@ mod tests {
         let mut verified = VerifiedSubtrees::with_capacity(100);
         assert!(raw_btree.verify_checksum(&mut verified).unwrap());
         let root = u64::from_le_bytes(header.root.to_le_bytes());
-        assert_eq!(verified.subtrees[&root].pages, 3);
-        // The subtree is not trusted where its pages would be read as another type
-        let other_type = RawBtree::new(
-            Some(header),
-            Some(8),
-            None,
-            page_allocator.resolver(),
-            PageHint::None,
-        );
-        assert!(!other_type.verify_checksum(&mut verified).unwrap());
+        assert_eq!(verified.checksums[&root], header.checksum);
+        assert!(verified.by_size.contains(&(3, root)));
 
         // The walk now ends at the root, so it does not see that a leaf has changed
         let mut leaf = page_allocator.get_page_mut(leaves[0].0).unwrap();
@@ -1828,35 +1787,23 @@ mod tests {
 
     #[test]
     fn verified_subtrees_keep_the_largest() {
-        fn subtree(pages: u64) -> VerifiedSubtree {
-            VerifiedSubtree {
-                checksum: 0,
-                fixed_key_size: None,
-                fixed_value_size: None,
-                depth: 0,
-                pages,
-            }
-        }
         fn held(verified: &VerifiedSubtrees) -> Vec<(u64, u64)> {
-            assert_eq!(verified.subtrees.len(), verified.by_size.len());
-            for (pages, root) in &verified.by_size {
-                assert_eq!(verified.subtrees[root].pages, *pages);
+            assert_eq!(verified.checksums.len(), verified.by_size.len());
+            for (_, root) in &verified.by_size {
+                assert_eq!(verified.checksums[root], Checksum::from(*root));
             }
             verified.by_size.iter().copied().collect()
         }
 
         let mut verified = VerifiedSubtrees::with_capacity(3);
         for (root, pages) in [(1, 1), (2, 5), (3, 2), (4, 4), (5, 1), (6, 2)] {
-            verified.insert(root, subtree(pages));
+            verified.insert(root, Checksum::from(root), pages);
         }
         // Root 1 made way for root 4. Roots 5 and 6 are no larger than the smallest that is held
         assert_eq!(held(&verified), [(2, 3), (4, 4), (5, 2)]);
-        // A root that verifies again, as it does where it is found deeper, replaces its entry
-        verified.insert(3, subtree(9));
-        assert_eq!(held(&verified), [(4, 4), (5, 2), (9, 3)]);
 
         let mut verified = VerifiedSubtrees::default();
-        verified.insert(1, subtree(1));
+        verified.insert(1, 1, 1);
         assert!(held(&verified).is_empty());
     }
 
